@@ -10,31 +10,80 @@ const fs = require("fs");
 
 const REQUEST_TIMEOUT_MS = 40000;
 
+// With no camera request for this long, the helper is stopped and the camera
+// freed. The next request starts it again (and re-runs detect) transparently.
+// Covers a copy left open mid-check, so RPS isn't locked out by it.
+const IDLE_STOP_MS = Number(process.env.CFC_CAMERA_IDLE_MS) || 5 * 60 * 1000; // env override is for testing
+
+// Errors that mean the helper's camera session is dead, not just that one
+// command failed. The helper is restarted so the next try gets a fresh session
+// instead of hitting the same dead handle forever (gotcha #29, and location
+// 0282, 2026-11-30: 11 minutes of "Invalid Handle" until the app was killed).
+const DEAD_SESSION = /Invalid Handle|did not respond|helper exited|Camera helper is not running/i;
+
 // ---------------------------------------------------------------- helper-backed
+// CameraHost.exe runs only while the camera is actually needed (check steps
+// 2-4, Camera Setting Bypass, Settings). Since 1.5.7 it is NOT started at app
+// launch: a helper that is running claims the camera whenever it is powered
+// on, so a copy sitting on the Welcome screen (e.g. the 6:30am Kaseya launch
+// at 0282) locked RPS out of the camera all morning.
 class HelperCamera {
   constructor(exePath, logFile) {
     this.mode = "hardware";
+    this._exePath = exePath;
     this._nextId = 1;
     this._pending = new Map();
     this._buf = "";
     this._logFile = logFile || null;
+    this._proc = null;
+    this._starting = null; // promise while a spawn + detect is in progress
+    this._stopping = null; // promise while the helper is being shut down
+    this._idleTimer = null;
+    this._orphansChecked = false;
+  }
 
+  // Start the helper (if it isn't running) and open the camera session.
+  // Every spawn runs detect first: settings/capture/set fail on a helper that
+  // hasn't connected yet.
+  _ensure() {
+    if (this._proc && !this._starting) return Promise.resolve();
+    if (this._starting) return this._starting;
+    this._starting = (async () => {
+      if (this._stopping) await this._stopping;
+      this._spawn();
+      this._lastDetect = null;
+      // A "not found" here is fine; the caller's own command reports it.
+      try { this._lastDetect = await this._send("detect"); } catch {}
+    })().finally(() => { this._starting = null; });
+    return this._starting;
+  }
+
+  _spawn() {
     // A CameraHost orphaned by a crashed/force-closed session keeps the camera's
-    // USB session open and blocks every new run — reclaim it before spawning.
-    try {
-      const r = spawnSync("taskkill", ["/F", "/IM", "CameraHost.exe"], { windowsHide: true });
-      if (r.status === 0) this._log("[camera-bridge] killed orphaned CameraHost.exe from a previous session");
-    } catch {}
+    // USB session open and blocks every new run — reclaim it before the first
+    // spawn. Only once: later spawns follow our own helper's confirmed exit.
+    if (!this._orphansChecked) {
+      this._orphansChecked = true;
+      try {
+        const r = spawnSync("taskkill", ["/F", "/IM", "CameraHost.exe"], { windowsHide: true });
+        if (r.status === 0) this._log("[camera-bridge] killed orphaned CameraHost.exe from a previous session");
+      } catch {}
+    }
 
-    this._log(`[camera-bridge] spawning helper: ${exePath}`);
-    this._proc = spawn(exePath, [], { cwd: path.dirname(exePath), windowsHide: true });
-    this._proc.stdout.on("data", (chunk) => this._onData(chunk));
-    this._proc.stderr.on("data", (chunk) => this._log(String(chunk).trim()));
-    this._proc.on("exit", (code) => {
+    this._log(`[camera-bridge] spawning helper: ${this._exePath}`);
+    this._buf = "";
+    const proc = spawn(this._exePath, [], { cwd: path.dirname(this._exePath), windowsHide: true });
+    this._proc = proc;
+    proc.stdout.on("data", (chunk) => this._onData(chunk));
+    proc.stderr.on("data", (chunk) => this._log(String(chunk).trim()));
+    proc.on("error", (e) => this._log("[camera-bridge] helper failed to start: " + e.message));
+    proc.on("exit", (code) => {
       this._log("[camera-bridge] helper exited " + code);
-      for (const [, p] of this._pending) p.reject(new Error("Camera helper exited"));
+      if (this._proc !== proc) return;
+      for (const [, p] of this._pending) { clearTimeout(p.timer); p.reject(new Error("Camera helper exited")); }
       this._pending.clear();
       this._proc = null;
+      this._clearIdle();
     });
   }
 
@@ -67,7 +116,8 @@ class HelperCamera {
     }
   }
 
-  _request(cmd, args) {
+  // Raw send to the running helper (no spawn).
+  _send(cmd, args) {
     if (!this._proc) return Promise.reject(new Error("Camera helper is not running"));
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
@@ -76,14 +126,51 @@ class HelperCamera {
         reject(new Error(`Camera did not respond (${cmd})`));
       }, REQUEST_TIMEOUT_MS);
       this._pending.set(id, { resolve, reject, timer });
-      this._proc.stdin.write(JSON.stringify({ id, cmd, args: args || {} }) + "\n");
+      try { this._proc.stdin.write(JSON.stringify({ id, cmd, args: args || {} }) + "\n"); }
+      catch (e) { clearTimeout(timer); this._pending.delete(id); reject(e); }
     });
+  }
+
+  // Every camera command: start the helper on demand, send, and on a dead
+  // session restart the helper so the operator's next "Try again" works.
+  async _request(cmd, args) {
+    this._clearIdle();
+    try {
+      const wasRunning = !!this._proc;
+      await this._ensure();
+      // _ensure() already ran detect on a fresh helper -- don't run it twice.
+      if (cmd === "detect" && !wasRunning && this._lastDetect) return this._lastDetect;
+      const data = await this._send(cmd, args);
+      return data;
+    } catch (e) {
+      if (DEAD_SESSION.test(e && e.message)) {
+        this._log(`[camera-bridge] camera session lost (${cmd}: ${e.message}) -- restarting helper on next use`);
+        this.stop();
+      }
+      throw e;
+    } finally {
+      this._armIdle();
+    }
+  }
+
+  _armIdle() {
+    this._clearIdle();
+    if (!this._proc) return;
+    this._idleTimer = setTimeout(() => {
+      if (this._pending.size || this._starting) return this._armIdle();
+      this._log("[camera-bridge] camera idle -- stopping helper to free the camera");
+      this.stop();
+    }, IDLE_STOP_MS);
+  }
+
+  _clearIdle() {
+    if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null; }
   }
 
   detect() { return this._request("detect"); }
   settings() { return this._request("settings"); }
   set(props) { return this._request("set", props); }
-  release() { return this._request("release"); }
+  release() { return this._proc ? this._request("release") : Promise.resolve({}); }
 
   async capture(saveDir) {
     const savePath = path.join(saveDir, `cfc-capture-${Date.now()}.jpg`);
@@ -91,29 +178,40 @@ class HelperCamera {
     return { file, dataUrl: fileToDataUrl(file) };
   }
 
-  quit() {
-    if (!this._proc) return;
-    try { this._proc.stdin.write(JSON.stringify({ id: 0, cmd: "quit" }) + "\n"); } catch {}
-    const proc = this._proc;
-    setTimeout(() => { try { proc.kill(); } catch {} }, 2000);
+  // Start the helper ahead of need (the operator is on the checklist), so the
+  // camera step doesn't wait on process start. Errors are ignored here; the
+  // first real command reports them.
+  warm() {
+    this._clearIdle();
+    return this._ensure().catch(() => {}).finally(() => this._armIdle());
   }
 
+  quit() { this.stop(); }
+
+  // Stops the helper and resolves once the process has actually exited.
   // release() alone closes the EDSDK/PTP session but leaves CameraHost.exe
   // running — the vendor SDK ties the USB claim to the *process*, not just
   // the session, so a handoff to another app (RPS) can still find the camera
-  // busy even after a successful release. This waits for the helper process
-  // to actually exit before resolving, so the USB device is genuinely free.
-  releaseForHandoff() {
-    if (!this._proc) return Promise.resolve();
+  // busy even after a successful release.
+  stop() {
+    this._clearIdle();
+    if (this._stopping) return this._stopping;
     const proc = this._proc;
-    return new Promise((resolve) => {
+    if (!proc) return Promise.resolve();
+    this._stopping = new Promise((resolve) => {
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
       proc.once("exit", finish);
       try { proc.stdin.write(JSON.stringify({ id: 0, cmd: "quit" }) + "\n"); } catch {}
       setTimeout(() => { try { proc.kill(); } catch {}; finish(); }, 3000);
+    }).finally(() => {
+      if (this._proc === proc) this._proc = null;
+      this._stopping = null;
     });
+    return this._stopping;
   }
+
+  releaseForHandoff() { return this.stop(); }
 }
 
 // ---------------------------------------------------------------- simulator
@@ -127,7 +225,7 @@ class SimulatorCamera {
       model: "Canon EOS Rebel T7 (simulated)",
       serial: "SIM-000123",
       battery: Number(process.env.CFC_SIM_BATTERY || 93), // override to test battery warnings
-      mode: "M",
+      mode: process.env.CFC_SIM_MODE || "M", // e.g. "Auto" for the mode-dial warning
       quality: "Fine JPEG",
       iso: "800",
       shutter: "1/160",
@@ -138,6 +236,9 @@ class SimulatorCamera {
       apertureValues: ["4.0", "4.5", "5.0", "5.6", "6.3", "7.1", "8.0", "9.0", "10", "11"],
       wbValues: ["Auto", "Daylight", "Shade", "Cloudy", "Tungsten", "Fluorescent", "Flash"],
     };
+    // No WB at all -- what a body on the Auto dial reports, or (with the
+    // default mode M) the stale-table state a Canon showed at 0882
+    if (process.env.CFC_SIM_WB_MISSING) { this._state.wb = null; this._state.wbValues = []; }
   }
 
   async detect() {
@@ -186,6 +287,8 @@ class SimulatorCamera {
 
   async release() { return {}; }
   async releaseForHandoff() { return {}; }
+  async warm() {}
+  async stop() {}
   quit() {}
 }
 

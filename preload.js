@@ -50,5 +50,7 @@ contextBridge.exposeInMainWorld("cfc", {
     set: (props) => ipcRenderer.invoke("camera:set", props),
     release: () => ipcRenderer.invoke("camera:release"),
     releaseForHandoff: () => ipcRenderer.invoke("camera:releaseForHandoff"),
+    warm: () => ipcRenderer.invoke("camera:warm"),
+    stop: () => ipcRenderer.invoke("camera:stop"),
   },
 });

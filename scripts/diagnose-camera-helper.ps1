@@ -178,7 +178,7 @@ if ($null -eq $ndp -or $null -eq $ndp.Release) {
 # --------------------------------------------------------------- 5. camera owners
 Section "Other apps that could hold the camera"
 $rivals = @("EOS Utility","EOSUtility","EOS Utility 2","EOS Utility 3","Nikon Transfer 2",
-            "CameraControl","digiCamControl","obs64","obs32","RPS","Skype","Teams","Zoom")
+            "CameraControl","digiCamControl","obs64","obs32","RPS","CentricsRPSClient","Skype","Teams","Zoom")
 $found = @()
 foreach ($r in $rivals) {
   $p = Get-Process -Name $r -ErrorAction SilentlyContinue
@@ -273,7 +273,7 @@ if (-not $log) {
     $code = [int]$Matches[1]
     Write-Host ""
     switch ($code) {
-      0           { Good "Last exit code 0 -- the most recent session ended normally." ; Warn "If 'Camera helper is not running' showed up after that, the app was left open after a finished run. Restarting the app clears it." }
+      0           { Good "Last exit code 0 -- the most recent session ended normally. (Since 1.5.7 the helper also stops normally whenever the app returns to Welcome or sits idle for 5 minutes.)" }
       1           { Warn "Last exit code 1 -- the helper was force-closed, most often by the app being opened a second time (see above)." }
       -1073741515 { Bad  "Exit 0xC0000135 -- a required DLL could not be loaded. Usually .NET 4.8 or the VC++140 runtimes." }
       -1073741701 { Bad  "Exit 0xC000007B -- bad image format. A 64-bit DLL got mixed into the 32-bit helper folder." }
@@ -400,9 +400,10 @@ if ($problems.Count -eq 0 -and $notes.Count -eq 0) {
   foreach ($p in $notes)    { Write-Host "   $n. $p" -ForegroundColor Yellow; $n++ }
 }
 Write-Host ""
-Write-Host "   Note: 'Try again' on that screen cannot recover once the helper"
-Write-Host "   has exited -- the app only spawns it at startup. After fixing"
-Write-Host "   anything above, CLOSE AND REOPEN the app."
+Write-Host "   Note: since 1.5.7 the app starts the helper only while the camera"
+Write-Host "   is needed and restarts it if the camera session is lost, so"
+Write-Host "   'Try again' can recover. If it still fails after fixing anything"
+Write-Host "   above, close and reopen the app."
 Write-Host ""
 
 # --------------------------------------------------------------- report

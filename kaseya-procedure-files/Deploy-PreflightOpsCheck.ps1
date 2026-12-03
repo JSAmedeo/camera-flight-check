@@ -171,7 +171,8 @@ try {
         # removes the old app\ folder). Logs\ and Diagnostics\ hold station history the log harvest
         # collects, and location-directory.json is the cached mall list for stations offline at launch.
         # The release zip never contains these names, so the extract below can't clash with them.
-        $Keep = @($Log, $VersionFile) + ('Logs', 'Diagnostics', 'Photos', 'location-directory.json' | ForEach-Object { Join-Path $Root $_ })
+        # restart.log is written by Restart-PreflightOpsCheck.ps1 (the 6:30am morning reset).
+        $Keep = @($Log, $VersionFile) + ('Logs', 'Diagnostics', 'Photos', 'location-directory.json', 'restart.log' | ForEach-Object { Join-Path $Root $_ })
         Get-ChildItem -Path $Root -Force | Where-Object { $Keep -notcontains $_.FullName } | Remove-Item -Recurse -Force
 
         Write-Log "Extracting to $Root"

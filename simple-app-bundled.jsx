@@ -1002,6 +1002,14 @@ function RevertedSettingsModal({ settings: s, onRetake }) {
 // Screen 3 — Camera check (real detect → capture → grey-card region → apply)
 // Stages: "auto" -> "shoot" -> "select" -> "applied"
 // ============================================================
+// Dial positions where the camera accepts setting changes (Canon and Nikon
+// names). A camera reading one of these but reporting no white balance isn't
+// on Auto -- its WB just didn't load -- so it gets its own message rather than
+// "turn the dial to M" while the stats right above it already say M
+// (location 0882, 2026-11-21).
+const CREATIVE_MODES = ["M", "Av", "Tv", "P", "A", "S", "B", "Bulb"];
+const isCreativeMode = (mode) => !!mode && CREATIVE_MODES.some((m) => m.toLowerCase() === String(mode).toLowerCase());
+
 function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
   const [stage, setStage] = React.useState("auto");
   const [detected, setDetected] = React.useState(null); // {model, serial}
@@ -1307,7 +1315,9 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
     // locks WB there). With nothing loaded at all, the read failed — different
     // problem, different message.
     const settingsLoaded = camSettings && (camSettings.isoValues || []).length > 0;
-    const modeWarn = settingsLoaded && (camSettings.wb == null || !(camSettings.wbValues || []).length);
+    const wbMissing = settingsLoaded && (camSettings.wb == null || !(camSettings.wbValues || []).length);
+    const modeWarn = wbMissing && !isCreativeMode(camSettings.mode);
+    const wbWarn = wbMissing && isCreativeMode(camSettings.mode);
     const readFail = camSettings && !settingsLoaded;
     const recheck = async () => {
       setRefreshing(true);
@@ -1375,6 +1385,13 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
                 <div className="s-cam-warn">
                   <SI.warn size={16} />
                   <span>{S.camera.shoot.autoModeWarnBefore}<b>{S.camera.shoot.autoModeWarnAuto}</b>{S.camera.shoot.autoModeWarnMiddle}<b>{S.camera.shoot.autoModeWarnDial}</b>{S.camera.shoot.autoModeWarnAfter}</span>
+                  <button onClick={recheck}>{S.common.recheck}</button>
+                </div>
+                }
+                {wbWarn &&
+                <div className="s-cam-warn">
+                  <SI.warn size={16} />
+                  <span>{fmt(S.camera.shoot.wbMissingWarn, { mode: camSettings.mode })}</span>
                   <button onClick={recheck}>{S.common.recheck}</button>
                 </div>
                 }
@@ -1470,8 +1487,13 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
         <SimpleFoot
           skip={<SkipButton onClick={onSkip} />}
           primary={
-          <button className="s-btn s-btn--warn s-btn--xl" disabled={busy} onClick={() => setStage("shoot")}>
-              <SI.retake size={16} /> {S.camera.select.retakePhoto}
+          // Captures straight away and lands back here with the new photo --
+          // going back to the shoot screen first made operators press
+          // Take Photo a second time for the same retake.
+          <button className="s-btn s-btn--warn s-btn--xl" disabled={busy} onClick={() => takePhoto()}>
+              {busy && busyLabel === S.common.takingPhoto ?
+              <><div className="s-spinner" /> {S.common.takingPhoto}</> :
+              <><SI.retake size={16} /> {S.camera.select.retakePhoto}</>}
             </button>
           } />
         {revertedSettings &&
@@ -1946,7 +1968,8 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
   const [camSettings, setCamSettings] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const [camError, setCamError] = React.useState(null);
-  const [adjustNote, setAdjustNote] = React.useState(null); // shown on aim after auto-fix
+  const [adjustNote, setAdjustNote] = React.useState(null); // shown in the colors card after an auto-fix retake
+  const [adjustPhase, setAdjustPhase] = React.useState(null); // label on the fix button while it works
   // QA answers
   const [centered, setCentered] = React.useState(null); // null | true | false
   const [crisp, setCrisp] = React.useState(null); // null | true | false
@@ -1966,18 +1989,17 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
   // Retakes triggered from inside a QA card keep the earlier answers so the
   // operator lands back on the card they came from (keep: 0 = re-answer all,
   // 1 = keep "centered", 2 = keep "centered" + "crisp"). Colors always re-ask.
-  const [pendingKeep, setPendingKeep] = React.useState(0);
-
-  const takePhoto = async (keep = 0) => {
+  // `note` is what an auto-fix changed; it stays up in the colors card for
+  // the new photo, and any other retake clears it.
+  const takePhoto = async (keep = 0, note = null) => {
     setBusy(true); setCamError(null);
+    setAdjustNote(note);
     try {
       const p = await cam.capture();
       setPhoto(p.dataUrl);
       if (keep < 1) setCentered(null);
       if (keep < 2) setCrisp(null);
       setColorSel([]);
-      setPendingKeep(0);
-      setAdjustNote(null);
       const s = await cam.settings().catch(() => null);
       if (s) setCamSettings(s);
       setStage("review");
@@ -1986,10 +2008,13 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
     } finally { setBusy(false); }
   };
 
-  // Apply exposure fixes for the selected color problems, then send the
-  // operator back to take a fresh test photo.
+  // Apply exposure fixes for the selected color problems, then take the new
+  // test photo straight away. The operator stays on this screen with the
+  // colors question open again and what changed shown inside it -- it used
+  // to send them to a separate screen to press Take Photo themselves.
   const applyColorFixes = async () => {
-    setBusy(true); setCamError(null);
+    setBusy(true); setCamError(null); setAdjustPhase(S.testPhoto.adjusting);
+    let note = null;
     try {
       const ev = Math.max(-2, Math.min(2,
       colorSel.reduce((sum, k) => {
@@ -2039,16 +2064,19 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
         let after = null;
         try { after = await cam.settings(); } catch {}
         setCamSettings(after || { ...camSettings, ...plan });
-        setAdjustNote(fmt(S.testPhoto.adjustedNote, { changes: labels.join(", ") }));
+        note = fmt(S.testPhoto.adjustedNote, { changes: labels.join(", ") });
       } else {
-        setAdjustNote(S.testPhoto.atLimitNote);
+        note = S.testPhoto.atLimitNote;
       }
       setColorFails((n) => n + 1);
-      setPendingKeep(2);
-      setStage("aim");
     } catch (e) {
       setCamError(errText(e));
-    } finally { setBusy(false); }
+      setBusy(false); setAdjustPhase(null);
+      return;
+    }
+    setAdjustPhase(S.common.takingPhoto);
+    await takePhoto(2, note);
+    setAdjustPhase(null);
   };
 
   // ---------- Stage: aim ----------
@@ -2072,18 +2100,8 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
                 <SettingsStrip s={camSettings} />
               </div>
               <div className="s-stage-side">
-                <h1 className="s-h1 s-h1--small s-h1--left">{adjustNote ? S.testPhoto.retakeTitle : S.testPhoto.aimTitle}</h1>
-                <p className="s-lede s-lede--left">
-                  {adjustNote ? S.testPhoto.retakeLede : S.testPhoto.aimLede}
-                </p>
-                {adjustNote &&
-                <div className="s-cam-warn">
-                  <SI.retake size={16} />
-                  <span>{adjustNote}</span>
-                </div>
-                }
-                {/* setup steps only matter on the first shot — skip them on adjust-retakes */}
-                {!adjustNote &&
+                <h1 className="s-h1 s-h1--small s-h1--left">{S.testPhoto.aimTitle}</h1>
+                <p className="s-lede s-lede--left">{S.testPhoto.aimLede}</p>
                 <ul className="s-checklist s-checklist--grouped">
                   <li>
                     <span className="s-checklist-dot" />
@@ -2107,7 +2125,6 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
                     </div>
                   </li>
                 </ul>
-                }
                 {camError && <div className="s-cam-error"><SI.warn size={16} /> {camError}</div>}
               </div>
             </div>
@@ -2118,7 +2135,7 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
           back={<button className="s-btn s-btn--back" disabled={busy} onClick={onBack}><SI.back /> {S.common.back}</button>}
           skip={<SkipButton onClick={onSkip} />}
           primary={
-          <button className="s-btn s-btn--primary s-btn--xl" disabled={busy} onClick={() => takePhoto(pendingKeep)}>
+          <button className="s-btn s-btn--primary s-btn--xl" disabled={busy} onClick={() => takePhoto()}>
               {busy ? <><div className="s-spinner" /> {S.common.takingPhoto}</> : <><SI.shutter size={22} /> {S.common.takePhoto}</>}
             </button>
           } />
@@ -2268,6 +2285,12 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
                   </div>
                   {activeCard === 2 && !colorsYes &&
                   <>
+                    {adjustNote &&
+                    <div className="s-cam-warn s-qa-note">
+                      <SI.retake size={16} />
+                      <span>{adjustNote}</span>
+                    </div>
+                    }
                     <div className="s-qa-chips">
                       <button
                       className={`s-qa-chip s-qa-chip--yes ${colorSel.includes("yes") ? "s-qa-chip--on" : ""}`}
@@ -2288,7 +2311,7 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
                     <div className="s-qa-help">
                       {S.testPhoto.colorFixHelp}
                       <button className="s-btn s-btn--primary s-qa-retake" disabled={busy} onClick={applyColorFixes}>
-                        {busy ? <><div className="s-spinner" /> {S.testPhoto.adjusting}</> : <>{S.testPhoto.adjustAndRetake}</>}
+                        {adjustPhase ? <><div className="s-spinner" /> {adjustPhase}</> : <>{S.testPhoto.adjustAndRetake}</>}
                       </button>
                     </div>
                     }
@@ -2317,7 +2340,10 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
             <button className="s-btn s-btn--warn s-btn--xl" disabled={busy} onClick={() => takePhoto(0)}>
               <SI.retake size={16} /> {S.camera.select.retakePhoto}
             </button>
-            <button className="s-btn s-btn--primary s-btn--xl" disabled={!colorsYes || busy} onClick={onNext}>
+            {/* Live as soon as the colors question is up, not only after its
+                Yes chip -- operators kept missing the chip and pressing this,
+                which did nothing. Pressing it counts as that Yes. */}
+            <button className="s-btn s-btn--primary s-btn--xl" disabled={activeCard !== 2 || busy} onClick={() => { setColorSel(["yes"]); onNext(); }}>
               <SI.check size={20} /> {S.testPhoto.looksGood}
             </button>
           </div>
@@ -3583,7 +3609,9 @@ function CameraBypassScreen({ settings, onSettingsChange, onClose }) {
   // means the mode dial is on Auto (the camera locks WB there); nothing
   // loaded at all is a real read failure, not a mode problem.
   const settingsLoaded = camState && (camState.isoValues || []).length > 0;
-  const modeWarn = settingsLoaded && (camState.wb == null || !(camState.wbValues || []).length);
+  const wbMissing = settingsLoaded && (camState.wb == null || !(camState.wbValues || []).length);
+  const modeWarn = wbMissing && !isCreativeMode(camState.mode);
+  const wbWarn = wbMissing && isCreativeMode(camState.mode);
   const readFail = camState && !settingsLoaded;
   const checking = busy && !camState;
   const isConnected = detected && detected.connected;
@@ -3687,6 +3715,12 @@ function CameraBypassScreen({ settings, onSettingsChange, onClose }) {
                   <div className="s-cam-warn">
                     <SI.warn size={16} />
                     <span>{T.modeWarnBefore}<b>{T.modeWarnAuto}</b>{T.modeWarnMiddle}<b>{T.modeWarnDial}</b>{T.modeWarnAfter}</span>
+                  </div>
+                  }
+                  {wbWarn &&
+                  <div className="s-cam-warn">
+                    <SI.warn size={16} />
+                    <span>{fmt(T.wbMissingWarn, { mode: camState.mode })}</span>
                   </div>
                   }
                 </section>
@@ -3933,6 +3967,21 @@ function SimpleApp() {
       pendingPush.current = null;
     }
   }, [settingsOpen]);
+
+  // The camera helper runs only while something can use the camera: check
+  // steps 2-4 (started on the checklist so the camera step doesn't wait on
+  // it), Camera Setting Bypass, and Settings (overlay photo / WB list). On the
+  // Welcome screen it's stopped, so a copy left waiting there -- like the
+  // 6:30am Kaseya launch -- never holds the camera RPS needs. It also stops as
+  // soon as the Done screen appears: operators were reaching Done, leaving the
+  // app open and starting RPS by hand, which found the camera still held.
+  // Done's own Finish button stops it again before launching RPS (harmless).
+  const cameraNeeded = (step >= 2 && step <= 4) || bypassOpen || settingsOpen;
+  React.useEffect(() => {
+    if (!(cam && cam.warm && cam.stop)) return;
+    if (cameraNeeded) cam.warm().catch(() => {});
+    else cam.stop().catch(() => {});
+  }, [cameraNeeded, step]);
 
   const next = () => setStep((s) => Math.min(5, s + 1));
   const back = () => setStep((s) => Math.max(1, s - 1));

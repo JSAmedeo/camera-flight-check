@@ -217,6 +217,59 @@ Notes that matter for the procedure:
   `ed80519`). It only takes effect once that copy is uploaded to VSA as
   `VSASharedFiles\Deploy-PreflightOpsCheck.ps1`.
 
+## Morning reset (Kaseya, scheduled 6:30am)
+
+The **Camera Flight Check - Morning Reset** procedure replaces the earlier
+`CloseRPS_Start_Preflight` procedure. It closes RPS, closes Camera Flight Check
+**and its camera helper**, then opens a fresh copy on the signed-in user's desktop,
+so the app is waiting on the Welcome screen when staff arrive. The script is
+[kaseya-procedure-files/Restart-PreflightOpsCheck.ps1](kaseya-procedure-files/Restart-PreflightOpsCheck.ps1),
+uploaded as `VSASharedFiles\Restart-PreflightOpsCheck.ps1`. The importable procedure
+is [kaseya-procedure-files/Procedure-MorningReset.xml](kaseya-procedure-files/Procedure-MorningReset.xml).
+
+**Why it changed (location 0282, 2026-11-27 and 11-30).** The old procedure opened
+the app only if it wasn't already running, and never closed the camera helper.
+Two things went wrong:
+- A 1.5.6 copy opened at 6:30 starts its camera helper at launch. When staff power
+  the camera on hours later, that copy claims it, so RPS can't use it.
+- A copy that opened without a window (screen locked at 6:30) was then left
+  alone every morning after, because the procedure saw it as already running.
+
+1.5.7 only runs the camera helper while a check is actually using the camera, and
+this procedure always closes everything and starts fresh.
+
+### What it does
+
+| Step | Runs as | What |
+|---|---|---|
+| File path check | SYSTEM | `C:\preflight-ops-check\Camera Flight Check.exe` must exist, otherwise it stops with nothing changed |
+| Close RPS | SYSTEM | `CentricsRPSClient.exe` (skip with `-CloseRps No`) |
+| Close the app | SYSTEM | `Camera Flight Check.exe` and `CameraHost.exe`, waits up to 15 s |
+| Open the app | Signed-in user (one-off scheduled task, removed right after) | Only if the installed build is **1.5.7 or newer** (read from `C:\preflight-ops-check\version`). Older builds are closed but not reopened, with a WARNING, so this procedure is safe to schedule before 1.5.7 reaches every station |
+
+It prefers the `chp` user if several are signed in. With nobody signed in, it
+closes the apps, opens nothing, and ends `INCOMPLETE` (exit 2).
+
+### Procedure steps
+
+| # | Step | Settings |
+|---|---|---|
+| 1 | `writeFile` | `VSASharedFiles\Restart-PreflightOpsCheck.ps1` → `<tmp>\Restart-PreflightOpsCheck.ps1` |
+| 2 | `executeShellCommandToVariable` | System, 64-bit: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<tmp>\Restart-PreflightOpsCheck.ps1"` |
+| 3 | `writeProcedureLogEntry` | `#global:cmdresults#` |
+| 4 | `IF checkVariable` | `#global:cmdresults#` Does Not Contain `Morning reset completed` → log "FAILED or INCOMPLETE" |
+| 5 | `IF checkVariable` | `#global:cmdresults#` Contains `WARNING(S)` → log "finished with warnings" |
+| 6 | `deleteFile` | `<tmp>\Restart-PreflightOpsCheck.ps1` |
+
+After importing the XML, open the procedure in the editor and check both IF steps
+came through; if not, add them by hand as above. A run takes under a minute, so a
+5-minute time limit is plenty.
+
+A good run ends with `Camera Flight Check is open` and
+`=== Morning reset completed successfully ===`. The full history is in
+`C:\preflight-ops-check\restart.log` on the station (kept across updates by the
+deploy script).
+
 ## Station PC requirements
 
 | Requirement | Notes |

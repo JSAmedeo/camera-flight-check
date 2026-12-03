@@ -167,6 +167,7 @@ namespace CameraHost
             // camera was actually in a valid mode (A), which the UI mistakes for a
             // genuine Auto-dial warning. Wait for both; a true Auto-dial body still
             // exits via the same 12s cap since its WB table never arrives either.
+            bool wbReread = false;
             for (int waited = 0; waited < 12000; waited += 250)
             {
                 var loaded = OnPump<bool>(() =>
@@ -174,6 +175,7 @@ namespace CameraHost
                     dev.WhiteBalance != null && dev.WhiteBalance.Values != null && dev.WhiteBalance.Values.Count > 0 &&
                     dev.CompressionSetting != null && dev.CompressionSetting.Values != null && dev.CompressionSetting.Values.Count > 0);
                 if (loaded) break;
+                if (!wbReread) wbReread = OnPump<bool>(() => RereadStaleWb(dev));
                 Thread.Sleep(250);
             }
             return OnPump<object>(() => new
@@ -192,6 +194,37 @@ namespace CameraHost
                 apertureValues = Vals(dev.FNumber),
                 wbValues = Vals(dev.WhiteBalance),
             });
+        }
+
+        // Dial positions where the camera accepts WB/exposure writes (Canon and Nikon names).
+        private static readonly HashSet<string> CreativeModes =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "M", "Av", "Tv", "P", "A", "S", "B", "Bulb" };
+
+        // digiCamControl's Canon driver builds the WB table once, at session start, and on a
+        // dial change rebuilds ISO/shutter/aperture (ReInitIso etc.) but never WB. A body that
+        // connected on the Auto dial (empty WB table) therefore kept reporting no WB after the
+        // operator turned it to M, and the UI kept showing the Auto-mode warning over a
+        // camera reading "M" (location 0882, 2026-11-21). When the mode is a creative one
+        // but the table is empty, call the driver's own private InitWb() to read it again.
+        // Returns true once it has tried, so it runs at most once per settings read.
+        private static bool RereadStaleWb(ICameraDevice dev)
+        {
+            if (dev.IsoNumber == null || dev.IsoNumber.Values == null || dev.IsoNumber.Values.Count == 0) return false;
+            var mode = Val(dev.Mode);
+            if (mode == null || !CreativeModes.Contains(mode)) return false;
+            var initWb = dev.GetType().GetMethod("InitWb",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            if (initWb == null) return true; // not a Canon driver; nothing to re-read with
+            try
+            {
+                initWb.Invoke(dev, null);
+                Log($"WB table empty in mode {mode}; re-read it -> {Vals(dev.WhiteBalance).Count} values, current={Val(dev.WhiteBalance) ?? "null"}");
+            }
+            catch (Exception ex)
+            {
+                Log("WB re-read failed: " + (ex.InnerException ?? ex).Message);
+            }
+            return true;
         }
 
         private static object Capture(string savePath)

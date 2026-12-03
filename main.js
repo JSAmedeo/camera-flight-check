@@ -498,9 +498,23 @@ if (!process.argv.some((a) => a.startsWith("--screenshot"))) {
     lostInstanceLock = true;
     app.quit();
   } else {
+    // A second launch hands control to this copy. If this copy has lost its
+    // window (it never showed, or the page died), there's nothing to bring
+    // forward -- and it's still holding the camera, so RPS can't get it.
+    // Field report 2026-11-27: four "Camera Flight Check" processes under
+    // Background processes, no window, camera locked. Restart cleanly instead
+    // of ignoring the double-click; will-quit frees the camera first.
     app.on("second-instance", () => {
       const [win] = BrowserWindow.getAllWindows();
-      if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+        return;
+      }
+      diagLog("second launch found this copy with no window -- restarting it");
+      app.relaunch();
+      app.quit();
     });
   }
 }
@@ -511,6 +525,30 @@ const screenshotArg = process.argv.find((a) => a.startsWith("--screenshot="));
 const forceSimulator = process.argv.includes("--simulate");
 
 let camera = null;
+
+// Window-lifecycle events go in camera-host.log alongside the helper's own
+// lines, so a harvested log shows why a copy was left holding the camera.
+function diagLog(msg) {
+  if (camera && camera._log) camera._log("[main] " + msg);
+  else console.log("[main] " + msg);
+}
+
+// Test and grey-card captures are only needed during the run that took them
+// (calibration evidence is copied to Diagnostics separately), but nothing ever
+// deleted them, so %TEMP%\camera-flight-check grew with every run. Clear the
+// previous sessions' captures at startup. Only files this app names
+// (cfc-capture-<digits>.jpg) are deleted, each by its exact path, never the
+// folder or anything else in it (gotcha #22).
+function pruneCaptures(dir) {
+  let removed = 0;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^cfc-capture-\d+\.jpg$/i.test(name)) continue;
+      try { fs.rmSync(path.join(dir, name), { force: true }); removed++; } catch {}
+    }
+  } catch {}
+  if (removed) diagLog(`removed ${removed} old capture(s) from ${dir}`);
+}
 
 function setupCamera() {
   // Admin-configurable via Settings > File Output Paths > Diagnostics; falls
@@ -528,6 +566,7 @@ function setupCamera() {
   });
   const captureDir = path.join(os.tmpdir(), "camera-flight-check");
   fs.mkdirSync(captureDir, { recursive: true });
+  pruneCaptures(captureDir);
 
   // Check-run event log — one JSON object per line, shaped for future POST to the API.
   // Lives in the per-user app data folder (e.g. %APPDATA%\camera-flight-check\check-runs.jsonl).
@@ -559,6 +598,10 @@ function setupCamera() {
   ipcMain.handle("camera:set", (_e, props) => camera.set(props));
   ipcMain.handle("camera:release", () => camera.release());
   ipcMain.handle("camera:releaseForHandoff", () => camera.releaseForHandoff());
+  // The renderer says when the camera is needed (check steps 2-4, Camera
+  // Setting Bypass, Settings) and when it isn't, so the helper only runs then.
+  ipcMain.handle("camera:warm", () => camera.warm());
+  ipcMain.handle("camera:stop", () => camera.stop());
 }
 
 function createWindow() {
@@ -627,7 +670,34 @@ function createWindow() {
   ipcMain.on("app:versionSync", (e) => { e.returnValue = app.getVersion(); });
   win.loadFile(path.join(__dirname, process.argv.includes("--verify") ? "__verify.html" : "Camera Flight Check.html"));
 
+  // The window is created hidden and shown on ready-to-show. Chromium can skip
+  // that event when nothing gets painted, for example when the session is locked
+  // or the remote-desktop session is disconnected at launch. The copy would then
+  // run with no window, holding the camera, and every double-click would be
+  // sent to it. Show the window anyway after a grace period.
+  const showFallback = screenshotArg ? null : setTimeout(() => {
+    if (!win.isDestroyed() && !win.isVisible()) {
+      diagLog("window never became ready -- showing it anyway");
+      win.show();
+    }
+  }, 15000);
+
+  // If the page process dies the window stays open but blank (fully
+  // invisible, since the window is transparent). The camera helper keeps
+  // running and RPS can't get the camera. Reload once; if it dies again,
+  // quit, which releases the camera.
+  let pageCrashes = 0;
+  win.webContents.on("render-process-gone", (_e, details) => {
+    diagLog(`page process gone (${details.reason}, exit ${details.exitCode})`);
+    if (details.reason === "clean-exit" || win.isDestroyed()) return;
+    if (++pageCrashes <= 1) win.reload();
+    else app.quit();
+  });
+  win.webContents.on("unresponsive", () => diagLog("page stopped responding"));
+  win.webContents.on("responsive", () => diagLog("page responding again"));
+
   win.once("ready-to-show", () => {
+    if (showFallback) clearTimeout(showFallback);
     if (screenshotArg) {
       win.show();
       const delayArg = process.argv.find((a) => a.startsWith("--shot-delay="));
@@ -710,7 +780,11 @@ app.on("will-quit", (event) => {
   if (camera && !quitting) {
     event.preventDefault();
     quitting = true;
+    diagLog("app quitting -- releasing camera");
     camera.releaseForHandoff().catch(() => {}).finally(() => app.exit(0));
   }
 });
 app.on("window-all-closed", () => app.quit());
+app.on("child-process-gone", (_e, d) => {
+  if (d.reason !== "clean-exit") diagLog(`${d.type} process gone (${d.reason}, exit ${d.exitCode})`);
+});

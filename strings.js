@@ -203,6 +203,7 @@ window.CFC_STRINGS = {
     modeWarnDial: "M",
     modeWarnAfter: ", then check again.",
     readFailWarn: "Couldn't read camera settings. Re-check the USB connection.",
+    wbMissingWarn: "The camera is on {mode}, but its white balance didn't load. Check again. If this stays, close and reopen this app.",
     currentTitle: "Current settings",
     adjustTitle: "Manually Adjust Camera Settings",
     isoLabel: "ISO",
@@ -361,6 +362,9 @@ window.CFC_STRINGS = {
       autoModeWarnMiddle: " mode, so we can't adjust its settings. Turn the top mode dial to ",
       autoModeWarnDial: "M",
       autoModeWarnAfter: ", then re-check.",
+      // Shown instead of the Auto warning when the dial IS on a manual mode
+      // but white balance didn't load ({mode} is what the camera reports)
+      wbMissingWarn: "The camera is on {mode}, but its white balance didn't load. Press Re-check. If this stays, close and reopen this app.",
     },
     select: {
       title: "Drag a box over the grey card",
@@ -376,7 +380,7 @@ window.CFC_STRINGS = {
       check3Title: "Happy with the box?",
       check3Text: "Tap the green checkmark to use it, or the red X to draw a new one.",
       check4Title: "Wrong photo?",
-      check4Text: "Go back to retake it with the card in view.",
+      check4Text: "Tap Retake photo to take a new one with the card in view.",
       retakePhoto: "Retake photo",
       confirmBox: "Use this box",
       discardBox: "Remove this box",
@@ -459,8 +463,6 @@ window.CFC_STRINGS = {
   testPhoto: {
     aimTitle: "Take a test photo",
     aimLede: "Take a test photo to check photo composition and quality. Use the tools to fine tune color and brightness.",
-    retakeTitle: "Take another test photo",
-    retakeLede: "We adjusted the camera — take a fresh shot to check the fix.",
     photoPlaceholder: "The test photo will appear here",
     photoTakenPill: "Photo taken",
     setup1Title: "Remove Grey Card",
@@ -469,8 +471,10 @@ window.CFC_STRINGS = {
     setup2Text: "A small gap above the chair back, not cropping it.",
     setup3Title: "Check the lighting",
     setup3Text: "Strobe should fire when you tap the button.",
-    adjustedNote: "Settings adjusted ({changes}) — take another test photo.",
-    atLimitNote: "The camera is already at its limit for that adjustment — take another photo and re-check.",
+    // shown inside the colors question after "Adjust camera & retake" has
+    // changed the settings and taken the new photo
+    adjustedNote: "We changed {changes} and took a new photo. Check the colors again.",
+    atLimitNote: "The camera can't go any further that way, so nothing was changed. Check the new photo.",
     reviewTitle: "Check the photo",
     checksPassed: "checks passed",
     checksOf: "of",
@@ -493,7 +497,7 @@ window.CFC_STRINGS = {
     colorTooDark: "Too dark",
     colorWashedOut: "Washed out",
     colorOverSaturated: "Over saturated",
-    colorFixHelp: "We'll adjust the camera for you, then you'll take another test photo.",
+    colorFixHelp: "We'll adjust the camera for you and take a new photo.",
     adjustAndRetake: "Adjust camera & retake",
     adjusting: "Adjusting…",
   },
