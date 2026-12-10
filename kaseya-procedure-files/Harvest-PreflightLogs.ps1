@@ -16,7 +16,7 @@
         camera-host.log             only there when the Diagnostics folder was unusable
         Crashpad\reports\           app crash dumps, if any
       App folder, C:\preflight-ops-check\
-        version, installed-version.txt, deploy.log
+        version, installed-version.txt, deploy.log, restart.log (6:30am morning reset)
       Completion logs folder (from settings.json, default C:\preflight-ops-check\Logs)
         sessions\*.jsonl            one file per run
       Diagnostics folder (from settings.json, default C:\preflight-ops-check\Diagnostics)
@@ -153,7 +153,7 @@ try {
     }
 
     # --- 2. App folder ------------------------------------------------------
-    foreach ($f in 'version', 'installed-version.txt', 'deploy.log') {
+    foreach ($f in 'version', 'installed-version.txt', 'deploy.log', 'restart.log') {
         Add-ToBundle (Join-Path $Root $f) (Join-Path 'AppFolder' $f)
     }
 

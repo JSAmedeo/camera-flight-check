@@ -87,6 +87,13 @@ Notes that matter for the procedure:
   hadn't applied on a test machine (2026-11-10). A running copy also locks its
   files, so extracting over it can fail part-way. Kill `CameraHost.exe` too: it's
   the camera helper, and one left behind holds the camera's USB connection.
+- **Close the app right before the old files are removed, not before the
+  download.** `Deploy-PreflightOpsCheck.ps1` does this on an update since
+  2026-12-09. At location 1100 on 2026-12-01 the app was closed first, an operator
+  opened it again during the one-minute download, and the delete stopped partway on
+  a file the camera helper had open. That left a half-removed install, and the
+  station logged no check runs until the deploy was re-run on 12-03. Schedule
+  deploys outside opening hours as well.
 
 - **Step 5 must run before the app is ever launched.** A zip that arrived over a
   network carries Windows' "Mark of the Web", and Windows propagates it to every
@@ -150,6 +157,7 @@ It copies these files and never moves or deletes them:
 | Camera helper log (fallback) | `...\Camera Flight Check\camera-host.log` (only where Diagnostics wasn't usable) |
 | Crash dumps | `...\Camera Flight Check\Crashpad\reports\` (only if the app crashed) |
 | Installed build | `C:\preflight-ops-check\version`, `installed-version.txt`, `deploy.log` |
+| Morning reset log | `C:\preflight-ops-check\restart.log` (only once the 6:30am reset has run there) |
 | Per-run session logs | `C:\preflight-ops-check\Logs\sessions\*.jsonl` |
 | Camera helper log | `C:\preflight-ops-check\Diagnostics\camera-host.log` |
 | Grey-card attempts | `C:\preflight-ops-check\Diagnostics\calibrations\<run>\analysis.json` |

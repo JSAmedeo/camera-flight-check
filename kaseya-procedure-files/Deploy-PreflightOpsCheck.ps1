@@ -141,10 +141,9 @@ try {
     $installed = if (Test-Path $VersionFile) { (Get-Content $VersionFile -TotalCount 1).Trim() } else { '' }
     $exeThere  = [bool](Get-ChildItem -Path $Root -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1)
 
-    # Close Pre-Flight if it's open (for every logged-in user) on every run, update or not
-    Stop-PreflightApp
-
     if ($installed -eq $zipName -and $exeThere -and -not $Force) {
+        # Close Pre-Flight if it's open (for every logged-in user) on every run, update or not
+        Stop-PreflightApp
         Write-Log "Already up to date ($zipName), skipping app download"
     } else {
         if ($installed) { Write-Log "Update found: $installed -> $zipName" } else { Write-Log "No version recorded, installing $zipName" }
@@ -173,6 +172,12 @@ try {
         # The release zip never contains these names, so the extract below can't clash with them.
         # restart.log is written by Restart-PreflightOpsCheck.ps1 (the 6:30am morning reset).
         $Keep = @($Log, $VersionFile) + ('Logs', 'Diagnostics', 'Photos', 'location-directory.json', 'restart.log' | ForEach-Object { Join-Path $Root $_ })
+
+        # Close Pre-Flight here, right before its files are removed, not before the download.
+        # Location 1100, 2026-12-01: the app was closed, an operator opened it again during the
+        # 1-minute download, and the delete below stopped partway on a file the camera helper had
+        # open (Accord.Video.DirectShow.dll), leaving a half-removed install until the next run.
+        Stop-PreflightApp
         Get-ChildItem -Path $Root -Force | Where-Object { $Keep -notcontains $_.FullName } | Remove-Item -Recurse -Force
 
         Write-Log "Extracting to $Root"

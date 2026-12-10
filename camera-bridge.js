@@ -40,16 +40,22 @@ class HelperCamera {
     this._stopping = null; // promise while the helper is being shut down
     this._idleTimer = null;
     this._orphansChecked = false;
+    this._stopGen = 0; // bumped by every stop(); see _request
   }
 
   // Start the helper (if it isn't running) and open the camera session.
   // Every spawn runs detect first: settings/capture/set fail on a helper that
   // hasn't connected yet.
   _ensure() {
-    if (this._proc && !this._starting) return Promise.resolve();
+    // A request that arrives while the helper is being stopped waits for the
+    // stop to finish and gets a fresh helper. Before this it was sent to the
+    // dying one and hung for the full request timeout (location 1100,
+    // 2026-12-08: Camera Setting Bypass closed and reopened within a second,
+    // then 40 seconds of waiting and "Camera helper is not running").
+    if (this._stopping) return this._stopping.then(() => this._ensure());
     if (this._starting) return this._starting;
+    if (this._proc) return Promise.resolve();
     this._starting = (async () => {
-      if (this._stopping) await this._stopping;
       this._spawn();
       this._lastDetect = null;
       // A "not found" here is fine; the caller's own command reports it.
@@ -135,17 +141,26 @@ class HelperCamera {
   // session restart the helper so the operator's next "Try again" works.
   async _request(cmd, args) {
     this._clearIdle();
+    let proc = null;
+    const stopGen = this._stopGen;
     try {
-      const wasRunning = !!this._proc;
+      const wasRunning = !!this._proc && !this._stopping;
       await this._ensure();
+      // A stop() happened while this request waited for the helper: it was
+      // meant for the session that just ended (its screen has usually closed),
+      // so fail it rather than send it to the fresh helper a newer request
+      // started.
+      if (this._stopGen !== stopGen) throw new Error("Camera helper exited");
       // _ensure() already ran detect on a fresh helper -- don't run it twice.
       if (cmd === "detect" && !wasRunning && this._lastDetect) return this._lastDetect;
+      proc = this._proc;
       const data = await this._send(cmd, args);
       return data;
     } catch (e) {
       if (DEAD_SESSION.test(e && e.message)) {
         this._log(`[camera-bridge] camera session lost (${cmd}: ${e.message}) -- restarting helper on next use`);
-        this.stop();
+        // Only stop the helper this request actually went to, never a newer one
+        if (proc && this._proc === proc) this.stop();
       }
       throw e;
     } finally {
@@ -198,6 +213,7 @@ class HelperCamera {
     if (this._stopping) return this._stopping;
     const proc = this._proc;
     if (!proc) return Promise.resolve();
+    this._stopGen++;
     this._stopping = new Promise((resolve) => {
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
@@ -205,7 +221,14 @@ class HelperCamera {
       try { proc.stdin.write(JSON.stringify({ id: 0, cmd: "quit" }) + "\n"); } catch {}
       setTimeout(() => { try { proc.kill(); } catch {}; finish(); }, 3000);
     }).finally(() => {
-      if (this._proc === proc) this._proc = null;
+      if (this._proc === proc) {
+        // Killed after the 3s grace: the exit event comes later and finds
+        // _proc already cleared, so it skips rejecting. Fail anything still
+        // waiting on this helper now instead of leaving it to time out at 40s.
+        for (const [, p] of this._pending) { clearTimeout(p.timer); p.reject(new Error("Camera helper exited")); }
+        this._pending.clear();
+        this._proc = null;
+      }
       this._stopping = null;
     });
     return this._stopping;
