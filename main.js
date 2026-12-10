@@ -22,7 +22,8 @@ const CALIBRATION_RETENTION = 30;
 // function, or an operator/admin deleting the wrong thing by hand (see
 // CLAUDE.md gotcha #22 -- an over-broad cleanup command once wiped this
 // entire folder in one shot; nothing here should ever be a single rm again).
-const CALIBRATION_TRASH_RETENTION = 60;
+// 40 since 1.5.8 (was 60): caps a station at 70 attempts, about 70-240 MB of photos.
+const CALIBRATION_TRASH_RETENTION = 40;
 
 // Moves the oldest calibration-evidence directories beyond the retention cap
 // into a .trash subfolder (never deletes them directly), then permanently
