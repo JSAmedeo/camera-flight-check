@@ -233,10 +233,28 @@ const S = window.CFC_STRINGS;
 const fmt = (tpl, vars) => String(tpl).replace(/\{(\w+)\}/g, (m, k) => vars[k] != null ? vars[k] : "");
 
 // Field-tuned tolerances (per user: under 1 stop of exposure error is fine)
-const EV_TOLERANCE = 1.0;   // stops — only correct/flag beyond this
+const EV_TOLERANCE = 1.0;   // stops too BRIGHT before we correct/flag
+// Stricter on the dark side (1.5.8): dark photos are the consistent field
+// complaint, and with the +1 stop target a camera left at the old standard
+// level reads 0.97 stop dark -- inside a 1-stop band, so it would never have
+// been brightened. 0.6, not 0.5: ISO snaps to the nearest full stop by value,
+// and anything under ~0.585 stop rounds back to the current ISO, which would
+// show "couldn't fix the brightness" for a change that was never possible.
+const EV_TOLERANCE_DARK = 0.6;
+// evDelta > 0 = needs brighter
+const evNeedsFix = (ev) => ev >= EV_TOLERANCE_DARK || ev <= -EV_TOLERANCE;
 const CAST_TOLERANCE = 0.3; // |log2(R/B linear)| — clearly visible cast
 const CAST_STRONG = 0.6;
 const CLIP_LIMIT = 0.2;     // fraction of near-clipped pixels → color unreliable
+
+// How many stops brighter than a standard 18% grey card calibration aims
+// (settings.greyCardTargetStops). The standard level is technically correct
+// for the light on the chair, but mall sets (dark trees, dark set pieces)
+// then look dark overall: field logs showed staff reopening the aperture to
+// put the card at ~150-185 of 255 vs the standard ~118, and one "Too dark"
+// press (+1 stop) on the test photo was usually enough (1.5.8, 2026-12-09).
+const DEFAULT_GREY_TARGET_STOPS = 1;
+const GREY_TARGET_OPTIONS = [0, 0.5, 1, 1.5, 2];
 
 // Nominal Kelvin for common WB preset names (Canon + Nikon vocabularies)
 const WB_KELVIN = {
@@ -285,15 +303,21 @@ function averageRegion(imgEl, nat) {
 
 const srgbToLinear = (v) => Math.pow(v / 255, 2.2);
 
-function analyzeGreyCard(imgEl, displayBox) {
+function analyzeGreyCard(imgEl, displayBox, targetStops) {
   const nat = mapRegionToNatural(imgEl, displayBox);
   const avg = averageRegion(imgEl, nat);
   const R = srgbToLinear(avg.r), G = srgbToLinear(avg.g), B = srgbToLinear(avg.b);
   const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+  const target = Number.isFinite(targetStops) ? targetStops : DEFAULT_GREY_TARGET_STOPS;
+  // stops away from a standard 18% grey card exposure (+ = underexposed)
+  const evFromGrey = Math.log2(0.18 / Math.max(Y, 0.001));
   return {
     avg,
-    // stops away from a properly exposed 18% grey card (+ = underexposed, − = overexposed)
-    evDelta: Math.log2(0.18 / Math.max(Y, 0.001)),
+    // stops away from this station's target (+ = needs brighter, − = needs darker).
+    // Everything downstream (tolerance, plan, applied screen) works from this.
+    evDelta: evFromGrey + target,
+    evFromGrey,
+    targetStops: target,
     // red/blue balance of the card (>1 = image is too warm)
     warmth: R / Math.max(B, 0.0001),
     // near-clipped pixels distort channel ratios → color judgment unreliable
@@ -387,7 +411,7 @@ function planCorrections(settings, analysis, limits) {
   const curIso = parseFloat(settings.iso);
   const curN = parseFloat(settings.aperture);
   if (!(curIso > 0)) return { plan, why };
-  const needEv = Math.abs(analysis.evDelta) >= EV_TOLERANCE ? analysis.evDelta : 0; // + = needs brighter
+  const needEv = evNeedsFix(analysis.evDelta) ? analysis.evDelta : 0; // + = needs brighter
 
   const apMin = limits.apertureMin ?? null;
   const apMax = limits.apertureMax ?? null;
@@ -1091,7 +1115,7 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
   const onRegion = async (box, imgEl) => {
     setBusy(true); setBusyLabel(S.camera.select.balancing); setCamError(null);
     try {
-      const analysis = analyzeGreyCard(imgEl, box);
+      const analysis = analyzeGreyCard(imgEl, box, settings.greyCardTargetStops);
       const nat = mapRegionToNatural(imgEl, box);
 
       // Sanity gate (REMEDIATION-PLAN.md CFC-04) -- refuse to write anything
@@ -1120,6 +1144,7 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
           outcome: "rejected", reasonCode,
           box: { display: box, natural: nat },
           avg: analysis.avg, evDelta: analysis.evDelta, warmth: analysis.warmth,
+          evFromGrey: analysis.evFromGrey, targetStops: analysis.targetStops,
           cameraSettingsBeforeAnalysis: camSettings
         });
         return;
@@ -1149,6 +1174,7 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
         outcome: "applied",
         box: { display: box, natural: nat },
         avg: analysis.avg, evDelta: analysis.evDelta, warmth: analysis.warmth,
+          evFromGrey: analysis.evFromGrey, targetStops: analysis.targetStops,
         cameraSettingsBeforeAnalysis: camSettings,
         cameraLimits: settings.cameraLimits,
         plan, why, applied, rejected
@@ -1523,7 +1549,7 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
     const evAbs = Math.abs(evd);
     measured.push(evAbs < 0.25 ?
     S.camera.applied.brightnessOnTarget :
-    evAbs < EV_TOLERANCE ?
+    !evNeedsFix(evd) ?
     fmt(S.camera.applied.brightnessWithin, { n: evAbs.toFixed(1), dir: evd < 0 ? S.camera.applied.dirBright : S.camera.applied.dirDark }) :
     fmt(S.camera.applied.brightnessIssue, { n: evAbs.toFixed(1), s: evAbs >= 1.05 ? "s" : "", dir: evd < 0 ? S.camera.applied.dirBright : S.camera.applied.dirDark }));
     measured.push(analysis.clipped >= CLIP_LIMIT ?
@@ -1580,7 +1606,7 @@ function ScreenCamera({ onNext, onBack, onSkip, settings, run }) {
         warn: true
       });
     }
-    if (Math.abs(evd) >= EV_TOLERANCE && before.iso === after.iso && before.aperture === after.aperture && !(rejected && rejected.iso)) {
+    if (evNeedsFix(evd) && before.iso === after.iso && before.aperture === after.aperture && !(rejected && rejected.iso)) {
       changes.push({
         label: S.camera.applied.brightnessNotFixedLabel,
         sub: S.camera.applied.brightnessNotFixed,
@@ -1961,7 +1987,7 @@ const COLOR_FIX_LABELS = () => ({
   saturated: S.testPhoto.colorOverSaturated
 });
 
-function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
+function ScreenTestPhoto({ onNext, onBack, onSkip, settings, run }) {
   const overlay = settings.overlay || {};
   const [stage, setStage] = React.useState("aim"); // "aim" | "review"
   const [photo, setPhoto] = React.useState(null);
@@ -2069,6 +2095,17 @@ function ScreenTestPhoto({ onNext, onBack, onSkip, settings }) {
         note = S.testPhoto.atLimitNote;
       }
       setColorFails((n) => n + 1);
+      // Which buttons were pressed and what moved, so the fleet's run logs show
+      // whether calibration lands where staff want it (e.g. how often "Too
+      // dark" is still needed after the 1.5.8 grey-card target change).
+      if (run && run.id && window.cfc && window.cfc.runs) {
+        window.cfc.runs.save({
+          type: "photo_adjusted", runId: run.id, fixes: [...colorSel], ev,
+          before: { iso: camSettings && camSettings.iso, aperture: camSettings && camSettings.aperture },
+          changed: plan, atLimit: !Object.keys(plan).length,
+          at: new Date().toISOString()
+        }).catch(() => {});
+      }
     } catch (e) {
       setCamError(errText(e));
       setBusy(false); setAdjustPhase(null);
@@ -3110,6 +3147,20 @@ function SettingsScreen({ settings, onSave, onClose, locked, onUnlock }) {
                   onChange={(e) => setField("cameraLimits", "apertureMax", numOrNull(e.target.value))} />
               </div>
             </div>
+            <div className="s-field" style={{ marginTop: 14 }}>
+              <label>{T.greyTargetLabel}</label>
+              <select
+                className="s-input"
+                value={String(draft.greyCardTargetStops ?? DEFAULT_GREY_TARGET_STOPS)}
+                onChange={(e) => setField("greyCardTargetStops", null, Number(e.target.value))}>
+                {GREY_TARGET_OPTIONS.map((n) =>
+                <option key={n} value={String(n)}>
+                    {n === 0 ? T.greyTargetStandard : fmt(T.greyTargetOption, { n, s: n > 1 ? "s" : "" })}
+                  </option>
+                )}
+              </select>
+              <div className="s-field-note">{T.greyTargetHelp}</div>
+            </div>
           </section>
           </>
           }
@@ -3915,6 +3966,7 @@ function SimpleApp() {
     skipReasonPrompt: true,
     skipReasons: ["Running Late", "Completed Earlier", "Equipment Issue", "Other"],
     cameraLimits: { allowedWb: ["Auto"], isoMin: 200, isoMax: 3200, apertureMin: 5.6, apertureMax: 16 },
+    greyCardTargetStops: DEFAULT_GREY_TARGET_STOPS,
     cameraDefaults: { iso: "400", shutter: "1/125", aperture: "7", wb: "Auto" },
     cameraPresets: [{ id: "baseline", name: "Baseline Default Settings", iso: "400", shutter: "1/125", aperture: "7", wb: "Auto" }],
     overlay: { ...DEFAULT_OVERLAY },
@@ -4054,7 +4106,7 @@ function SimpleApp() {
       case 1:return <ScreenWelcome onStart={startCheck} settings={settings} />;
       case 2:return <ScreenWalkAround checked={walkChecked} setChecked={setWalkChecked} onNext={next} onBack={back} onSkip={() => requestSkip("walkaround", S.steps[1])} />;
       case 3:return <ScreenCamera onNext={next} onBack={back} onSkip={() => requestSkip("camera", S.steps[2])} settings={settings} run={run} />;
-      case 4:return <ScreenTestPhoto onNext={next} onBack={back} onSkip={() => requestSkip("testphoto", S.steps[3])} settings={settings} />;
+      case 4:return <ScreenTestPhoto onNext={next} onBack={back} onSkip={() => requestSkip("testphoto", S.steps[3])} settings={settings} run={run} />;
       case 5:return <ScreenDone onRestart={restart} run={run} settings={settings} />;
       default:return null;
     }

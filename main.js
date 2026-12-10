@@ -125,6 +125,11 @@ function defaultSettings() {
     // only, ISO 200-3200, f/5.6-16 -- 5.6 is the widest every kit lens reaches
     // at any zoom, and the floor that lets calibration open up once ISO is maxed.
     cameraLimits: { allowedWb: ["Auto"], isoMin: 200, isoMax: 3200, apertureMin: 5.6, apertureMax: 16 },
+    // Stops brighter than a standard 18% grey card that calibration aims for
+    // (1.5.8). Mall sets look dark at the standard level; see
+    // DEFAULT_GREY_TARGET_STOPS in simple-app-bundled.jsx. New top-level key,
+    // so stations with a saved settings.json pick up this default too.
+    greyCardTargetStops: 1,
     // The grey-card escape hatch (REMEDIATION-PLAN.md CFC-04) reverts to
     // these instead of leaving the camera at whatever it happened to be set
     // to when a reading can't be trusted -- a known-good starting point for
