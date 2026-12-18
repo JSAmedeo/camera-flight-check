@@ -10,6 +10,7 @@
 //                                     isoValues, shutterValues, apertureValues, wbValues }
 //   capture  {savePath}          -> { file }
 //   set      {iso?, shutter?, aperture?, wb?} -> { applied: {..}, rejected: {..} }
+//   afmode   {set?}              -> { supported, raw, label }  (Nikon focus setting; set is for support/testing)
 //   release                      -> {}    (closes the USB session so RPS can attach)
 //   quit                         -> {}    (release + exit)
 //
@@ -129,6 +130,18 @@ namespace CameraHost
                 case "release": Release(); return new { };
                 case "quit": Release(); return new { };
                 case "ping": return new { pong = true };
+                case "afmode": // read the Nikon focus setting; {set:n} writes it (support/testing only)
+                {
+                    var dev = RequireDevice(); WaitForInit(dev);
+                    var set = args.Value<int?>("set");
+                    if (set.HasValue && IsNikon(dev))
+                    {
+                        if (set < 0 || set > 4 || set == 3) throw new Exception("set must be 0 (AF-S), 1 (AF-C), 2 (AF-A) or 4 (MF)");
+                        bool ok = OnPump<bool>(() => WriteNikonAfVerified(dev, set.Value, 5000));
+                        Log($"focus: set to {AfLabel(set)} by afmode command ({(ok ? "checked" : "NOT confirmed")})");
+                    }
+                    return OnPump<object>(() => ReadNikonAfMode(dev));
+                }
                 default: throw new Exception("Unknown command: " + cmd);
             }
         }
@@ -178,6 +191,7 @@ namespace CameraHost
                 if (!wbReread) wbReread = OnPump<bool>(() => RereadStaleWb(dev));
                 Thread.Sleep(250);
             }
+            try { RestorePendingNikonFocus(dev); } catch (Exception ex) { Log("focus: " + ex.Message); }
             return OnPump<object>(() => new
             {
                 model = dev.DeviceName,
@@ -241,36 +255,277 @@ namespace CameraHost
                 _lastPhoto = null;
             }
 
-            OnPump<object>(() =>
+            // Nikon: we switch focus to MF for the shot ourselves and put it back ourselves.
+            // digiCamControl's CapturePhotoNoAf does the same switch but its restore gives up
+            // silently on a busy camera, skips the restore entirely when its first read came
+            // back empty, and never happens at all if the helper is killed mid-shot. Field
+            // stations' Nikons were being left on MF (reported 2026-12-18; reproduced on a
+            // D5100 by killing the helper mid-capture). See NikonFocusGuard below.
+            int? focusToRestore = null;
+            bool focusUnknown = false;
+            if (IsNikon(dev))
             {
-                dev.IsBusy = true;
-                try
-                {
-                    dev.CapturePhotoNoAf();
-                }
-                catch
-                {
-                    // some bodies only expose AF capture
-                    dev.CapturePhoto();
-                }
-                return null;
-            });
-
-            // wait on the stdio thread — the pump must stay free to deliver the photo event
-            if (!_photoReady.WaitOne(TimeSpan.FromSeconds(20)))
-            {
-                dev.IsBusy = false;
-                throw new Exception("Timed out waiting for the camera to return the photo");
+                var prep = OnPump<Tuple<int?, bool>>(() => PrepareNikonFocus(dev));
+                focusToRestore = prep.Item1;
+                focusUnknown = prep.Item2;
             }
 
-            var photo = _lastPhoto;
-            OnPump<object>(() =>
+            try
             {
-                photo.CameraDevice.TransferFile(photo.Handle, savePath);
-                photo.CameraDevice.IsBusy = false;
-                return null;
-            });
-            return new { file = savePath };
+                OnPump<object>(() =>
+                {
+                    dev.IsBusy = true;
+                    if (IsNikon(dev) && focusUnknown)
+                        dev.CapturePhotoNoAf(); // the 1.5.7 path: never worse than before when we can't read focus
+                    else if (IsNikon(dev))
+                        NikonCaptureRetryingBusy(dev);
+                    else
+                    {
+                        try { dev.CapturePhotoNoAf(); }
+                        catch { dev.CapturePhoto(); } // some bodies only expose AF capture
+                    }
+                    return null;
+                });
+
+                // wait on the stdio thread — the pump must stay free to deliver the photo event
+                if (!_photoReady.WaitOne(TimeSpan.FromSeconds(20)))
+                {
+                    dev.IsBusy = false;
+                    throw new Exception("Timed out waiting for the camera to return the photo");
+                }
+
+                var photo = _lastPhoto;
+                OnPump<object>(() =>
+                {
+                    photo.CameraDevice.TransferFile(photo.Handle, savePath);
+                    photo.CameraDevice.IsBusy = false;
+                    return null;
+                });
+                return new { file = savePath };
+            }
+            finally
+            {
+                if (focusToRestore.HasValue)
+                    RestoreNikonFocus(dev, focusToRestore.Value, "after capture");
+            }
+        }
+
+        // ---------------- Nikon focus guard ----------------
+
+        private static bool IsNikon(ICameraDevice dev) =>
+            dev is CameraControl.Devices.Nikon.NikonBase && dev is CameraControl.Devices.BaseMTPCamera;
+
+        private const uint PTP_SetDevicePropValue = 0x1016;
+
+        // The driver's own lock (BaseCameraDevice.Locker, protected). Its background event
+        // poll takes it every few hundred ms; a PTP call made outside it collides with the
+        // poll and comes back busy or empty. On a D5100 that made focus reads fail for
+        // seconds at a time and a restore give up after 30s. Hold it per operation only:
+        // the photo-arrived event is delivered by that same poll.
+        private static readonly System.Reflection.FieldInfo LockerField =
+            typeof(BaseCameraDevice).GetField("Locker", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        private static T WithDeviceLock<T>(ICameraDevice dev, Func<T> fn)
+        {
+            var locker = LockerField?.GetValue(dev);
+            if (locker == null) return fn();
+            lock (locker) return fn();
+        }
+
+        private static int? ReadNikonAfRaw(ICameraDevice dev) => WithDeviceLock(dev, () =>
+        {
+            var r = ((CameraControl.Devices.BaseMTPCamera)dev).ExecuteReadDataEx(PTP_GetDevicePropValue, NIKON_AFModeSelect);
+            return r == null || r.Data == null || r.Data.Length == 0 ? (int?)null : (int?)r.Data[0];
+        });
+
+        // A busy camera answers reads with no data; keep asking for a while.
+        // Both loops are bounded by wall-clock time, not attempt count: a single call into a
+        // busy Nikon can itself take seconds (one restore ran 32s on a D5100 when counted by
+        // attempts), and a capture must stay well inside the bridge's 40s request timeout.
+        private static int? ReadNikonAfSettled(ICameraDevice dev, int timeoutMs)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                int? v = null;
+                try { v = ReadNikonAfRaw(dev); } catch { }
+                if (v.HasValue || clock.ElapsedMilliseconds >= timeoutMs) return v;
+                Thread.Sleep(200);
+            }
+        }
+
+        // Write, then read back; repeat until the camera reports the value or time runs out.
+        private static bool WriteNikonAfVerified(ICameraDevice dev, int value, int timeoutMs)
+        {
+            var mtp = (CameraControl.Devices.BaseMTPCamera)dev;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                try { WithDeviceLock(dev, () => { mtp.SetProperty(PTP_SetDevicePropValue, new[] { (byte)value }, NIKON_AFModeSelect); return 0; }); } catch { }
+                int? now = null;
+                try { now = ReadNikonAfRaw(dev); } catch { }
+                if (now == value) return true;
+                if (clock.ElapsedMilliseconds >= timeoutMs) return false;
+                Thread.Sleep(250);
+            }
+        }
+
+        private static string AfLabel(int? v) =>
+            v == null ? "unknown" : v.Value < AfModeLabels.Length ? AfModeLabels[v.Value] : "value " + v.Value;
+
+        // Returns (focus setting to put back after the shot or null when nothing was changed,
+        // true when the setting couldn't be read at all).
+        private static Tuple<int?, bool> PrepareNikonFocus(ICameraDevice dev)
+        {
+            // A setting left behind by a helper that was killed mid-shot comes first: the camera
+            // is on MF because of us, and reading it now would only say "MF".
+            int? pending = PendingFocus.Get(dev.SerialNumber);
+            // 15s: a D5100 answered nothing for ~4s after any focus write and ~8-10s after
+            // connecting (2026-12-18; the field logs show the same "busy right after init",
+            // e.g. 1393 on 12-02). Waiting it out beats failing the photo. The bridge gives
+            // capture 60s (CAPTURE_TIMEOUT_MS) to fit this plus the photo and the restore.
+            int? current = ReadNikonAfSettled(dev, 15000);
+            if (pending.HasValue)
+            {
+                Log($"focus: found {AfLabel(pending)} saved from an interrupted capture (camera now {AfLabel(current)})");
+                // only a successful read that isn't MF means someone already changed it;
+                // an empty read (busy camera) must not throw the saved value away
+                if (current.HasValue && current != 4) { PendingFocus.Clear(dev.SerialNumber); pending = null; }
+            }
+            int? original = pending ?? current;
+            if (original == null)
+            {
+                Log("focus: could not read the focus setting; using the driver's own no-autofocus capture");
+                return Tuple.Create((int?)null, true);
+            }
+            if (original == 3 || original == 4) { Log($"focus: {AfLabel(original)}; leaving it as is"); return Tuple.Create((int?)null, false); }
+
+            PendingFocus.Set(dev.SerialNumber, original.Value);
+            bool ok = WriteNikonAfVerified(dev, 4, 2000);
+            Log(ok ? $"focus: {AfLabel(original)} -> MF for the shot"
+                   : $"focus: could not switch {AfLabel(original)} to MF; shooting anyway");
+            return Tuple.Create(original, false);
+        }
+
+        // 5s cap keeps a capture inside the bridge's request timeout; a restore that runs out
+        // of time stays in the restore file and is retried on the next settings read,
+        // capture or release.
+        private static void RestoreNikonFocus(ICameraDevice dev, int value, string when)
+        {
+            bool ok;
+            try { ok = OnPump<bool>(() => WriteNikonAfVerified(dev, value, 5000)); }
+            catch (Exception ex) { Log($"focus: restore {when} failed: {ex.Message}"); return; }
+            if (ok) PendingFocus.Clear(dev.SerialNumber);
+            Log(ok ? $"focus: restored {AfLabel(value)} {when} (checked)"
+                   : $"focus: could NOT restore {AfLabel(value)} {when}; will try again next time the camera is used");
+        }
+
+        // Put back a setting saved by a helper that died mid-shot. Called from the camera
+        // screens' settings read and from release, so it heals before RPS gets the camera.
+        private static void RestorePendingNikonFocus(ICameraDevice dev)
+        {
+            if (dev == null || !IsNikon(dev)) return;
+            int? pending = PendingFocus.Get(dev.SerialNumber);
+            if (!pending.HasValue) return;
+            int? current = OnPump<int?>(() => ReadNikonAfSettled(dev, 2000));
+            if (current.HasValue && current != 4) { PendingFocus.Clear(dev.SerialNumber); return; } // changed by hand since
+            RestoreNikonFocus(dev, pending.Value, "from an interrupted capture");
+        }
+
+        // Plain shutter release, retried while the camera reports busy (the previous photo is
+        // still being written). Field logs at 1393/1346 show "MTP device busy" on retakes,
+        // and a D5100 reproduced it on photos ~1.5s apart.
+        // Sends the same no-autofocus release digiCamControl's CapturePhotoNoAf sends
+        // (0x90C0 InitiateCaptureRecInSdram, or 0x100E when not capturing to SDRAM), without
+        // its focus-mode juggling. dev.CapturePhoto() is NOT equivalent: on Nikon it sends
+        // 0x90CB "AF and capture", which a D5100 on MF answered with busy until it failed.
+        private const uint PTP_InitiateCapture = 0x100E;
+        private const uint NIKON_InitiateCaptureRecInSdram = 0x90C0;
+        private const uint PTP_RC_DeviceBusy = 0x2019;
+
+        private static void NikonCaptureRetryingBusy(ICameraDevice dev)
+        {
+            var mtp = (CameraControl.Devices.BaseMTPCamera)dev;
+            var nikon = (CameraControl.Devices.Nikon.NikonBase)dev;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                long waited = clock.ElapsedMilliseconds;
+                uint rc;
+                try
+                {
+                    rc = WithDeviceLock(dev, () =>
+                    {
+                        nikon.DeviceReady();
+                        return dev.CaptureInSdRam
+                            ? mtp.ExecuteWithNoData(NIKON_InitiateCaptureRecInSdram, 0xFFFFFFFF)
+                            : mtp.ExecuteWithNoData(PTP_InitiateCapture);
+                    });
+                }
+                catch (Exception ex) when (waited < 3000 && (ex.Message ?? "").IndexOf("busy", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    rc = PTP_RC_DeviceBusy; // the driver throws for busy instead of returning it
+                }
+                if (rc == PTP_RC_DeviceBusy && waited < 3000) { Thread.Sleep(250); continue; }
+                if (waited > 0) Log($"capture: camera was busy, released after {waited} ms");
+                ErrorCodes.GetException(rc); // throws for anything but OK
+                return;
+            }
+        }
+
+        // Survives the helper being killed: one line per camera serial, "serial=value".
+        private static class PendingFocus
+        {
+            private static string FilePath => Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Camera Flight Check", "nikon-focus-restore.txt");
+
+            private static Dictionary<string, int> Load()
+            {
+                var map = new Dictionary<string, int>();
+                try
+                {
+                    if (!File.Exists(FilePath)) return map;
+                    foreach (var line in File.ReadAllLines(FilePath))
+                    {
+                        var i = line.LastIndexOf('=');
+                        if (i > 0 && int.TryParse(line.Substring(i + 1), out var v)) map[line.Substring(0, i)] = v;
+                    }
+                }
+                catch (Exception ex) { Log("focus: could not read restore file: " + ex.Message); }
+                return map;
+            }
+
+            private static void Save(Dictionary<string, int> map)
+            {
+                try
+                {
+                    if (map.Count == 0) { if (File.Exists(FilePath)) File.Delete(FilePath); return; }
+                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                    File.WriteAllLines(FilePath, map.Select(kv => kv.Key + "=" + kv.Value));
+                }
+                catch (Exception ex) { Log("focus: could not write restore file: " + ex.Message); }
+            }
+
+            private static string Key(string serial) => string.IsNullOrEmpty(serial) ? "unknown" : serial;
+            public static int? Get(string serial) => Load().TryGetValue(Key(serial), out var v) ? v : (int?)null;
+            public static void Set(string serial, int v) { var m = Load(); m[Key(serial)] = v; Save(m); }
+            public static void Clear(string serial) { var m = Load(); if (m.Remove(Key(serial))) Save(m); }
+        }
+
+        // Nikon's body focus-mode setting (PTP 0xD161, "AF mode select"). Read straight from
+        // the camera, not from the driver's cached FocusMode property. Values (the driver's
+        // own labels): 0 AF-S, 1 AF-C, 2 AF-A, 3 "MF (hard)" = lens switch on M,
+        // 4 "MF (soft)" = MF chosen in the body's menu or written over USB.
+        private const uint PTP_GetDevicePropValue = 0x1015;
+        private const uint NIKON_AFModeSelect = 0xD161;
+        private static readonly string[] AfModeLabels = { "AF-S", "AF-C", "AF-A", "MF (lens switch)", "MF (camera setting)" };
+
+        private static object ReadNikonAfMode(ICameraDevice dev)
+        {
+            if (!IsNikon(dev)) return new { supported = false };
+            int? raw = ReadNikonAfSettled(dev, 2000);
+            return new { supported = true, raw, label = raw.HasValue ? AfLabel(raw) : null };
         }
 
         private static object SetProps(JObject args)
@@ -305,6 +560,9 @@ namespace CameraHost
 
         private static void Release()
         {
+            // last chance to put back a Nikon focus setting before RPS gets the camera
+            try { var d = GetDevice(); if (d != null && d.IsConnected) RestorePendingNikonFocus(d); }
+            catch (Exception ex) { Log("focus: " + ex.Message); }
             try
             {
                 OnPump<object>(() => { _manager.CloseAll(); return null; });

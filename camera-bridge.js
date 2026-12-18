@@ -9,6 +9,10 @@ const path = require("path");
 const fs = require("fs");
 
 const REQUEST_TIMEOUT_MS = 40000;
+// A Nikon capture can legitimately take longer: just after connecting the body answers
+// nothing for ~8-10s, the helper waits that out (up to 15s) before switching focus to MF,
+// then waits up to 20s for the photo and 5s to put the focus setting back. 1.5.8.
+const CAPTURE_TIMEOUT_MS = 60000;
 
 // With no camera request for this long, the helper is stopped and the camera
 // freed. The next request starts it again (and re-runs detect) transparently.
@@ -130,7 +134,7 @@ class HelperCamera {
       const timer = setTimeout(() => {
         this._pending.delete(id);
         reject(new Error(`Camera did not respond (${cmd})`));
-      }, REQUEST_TIMEOUT_MS);
+      }, cmd === "capture" ? CAPTURE_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
       this._pending.set(id, { resolve, reject, timer });
       try { this._proc.stdin.write(JSON.stringify({ id, cmd, args: args || {} }) + "\n"); }
       catch (e) { clearTimeout(timer); this._pending.delete(id); reject(e); }
