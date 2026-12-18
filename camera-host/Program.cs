@@ -38,6 +38,9 @@ namespace CameraHost
         private static PhotoCapturedEventArgs _lastPhoto;
         private static Control _pump; // marshals camera calls onto the message-pumped STA thread
         private static ApplicationContext _appContext;
+        // The device whose CameraInitDone has fired. IsConnected flips earlier than that on
+        // Nikon, and a focus write sent in between (~1-2s) is silently not taken (D5100).
+        private static volatile ICameraDevice _initDone;
 
         [STAThread]
         private static void Main()
@@ -63,7 +66,11 @@ namespace CameraHost
                 // webcams (WebCameraDevice) are never eligible.
                 if (IsRealCamera(d) && (_connectedDevice == null || Priority(d) > Priority(_connectedDevice)))
                     _connectedDevice = d;
-                d.CameraInitDone += dev => Log($"Camera init done: {dev.DeviceName} (IsConnected={dev.IsConnected})");
+                d.CameraInitDone += dev =>
+                {
+                    _initDone = dev;
+                    Log($"Camera init done: {dev.DeviceName} (IsConnected={dev.IsConnected})");
+                };
             };
             _manager.CameraDisconnected += d =>
             {
@@ -191,10 +198,13 @@ namespace CameraHost
                 if (!wbReread) wbReread = OnPump<bool>(() => RereadStaleWb(dev));
                 Thread.Sleep(250);
             }
-            try { RestorePendingNikonFocus(dev); } catch (Exception ex) { Log("focus: " + ex.Message); }
+            int? focusRaw = null;
+            try { focusRaw = EnsureNikonFocus(dev); } catch (Exception ex) { Log("focus: " + ex.Message); }
             return OnPump<object>(() => new
             {
                 model = dev.DeviceName,
+                focusMode = focusRaw.HasValue ? AfLabel(focusRaw) : null, // Nikon only; lands in analysis.json
+
                 battery = dev.Battery,
                 mode = Val(dev.Mode),
                 iso = Val(dev.IsoNumber),
@@ -265,6 +275,7 @@ namespace CameraHost
             bool focusUnknown = false;
             if (IsNikon(dev))
             {
+                WaitForNikonInitDone(dev);
                 var prep = OnPump<Tuple<int?, bool>>(() => PrepareNikonFocus(dev));
                 focusToRestore = prep.Item1;
                 focusUnknown = prep.Item2;
@@ -398,7 +409,15 @@ namespace CameraHost
                 Log("focus: could not read the focus setting; using the driver's own no-autofocus capture");
                 return Tuple.Create((int?)null, true);
             }
-            if (original == 3 || original == 4) { Log($"focus: {AfLabel(original)}; leaving it as is"); return Tuple.Create((int?)null, false); }
+            if (original == 3) { Log("focus: lens switch is on M; can't change that over USB, leaving it"); return Tuple.Create((int?)null, false); }
+            if (original == 4)
+            {
+                // Policy (user, 2026-12-18): a station found on manual focus goes back to auto.
+                // Older builds left many Nikons on MF, so MF here is almost always our leftover.
+                // The shot itself still uses MF; the restore below then lands on autofocus.
+                Log($"focus: found on {AfLabel(4)}; will set it to {AfLabel(AUTOFOCUS)} after the shot");
+                original = AUTOFOCUS;
+            }
 
             PendingFocus.Set(dev.SerialNumber, original.Value);
             bool ok = WriteNikonAfVerified(dev, 4, 2000);
@@ -410,26 +429,60 @@ namespace CameraHost
         // 5s cap keeps a capture inside the bridge's request timeout; a restore that runs out
         // of time stays in the restore file and is retried on the next settings read,
         // capture or release.
-        private static void RestoreNikonFocus(ICameraDevice dev, int value, string when)
+        // AF-A is what every fleet body (D3000-D3400, D5x00) offers in the viewfinder; a body
+        // that refuses it falls back to AF-S, which every Nikon AF body has.
+        private const int AUTOFOCUS = 2;          // AF-A
+        private const int AUTOFOCUS_FALLBACK = 0; // AF-S
+
+        // Returns the value now confirmed on the camera, or null if the write didn't take.
+        private static int? RestoreNikonFocus(ICameraDevice dev, int value, string when)
         {
             bool ok;
-            try { ok = OnPump<bool>(() => WriteNikonAfVerified(dev, value, 5000)); }
-            catch (Exception ex) { Log($"focus: restore {when} failed: {ex.Message}"); return; }
+            try
+            {
+                ok = OnPump<bool>(() => WriteNikonAfVerified(dev, value, 5000));
+                if (!ok && value == AUTOFOCUS)
+                {
+                    ok = OnPump<bool>(() => WriteNikonAfVerified(dev, AUTOFOCUS_FALLBACK, 2000));
+                    if (ok) value = AUTOFOCUS_FALLBACK;
+                }
+            }
+            catch (Exception ex) { Log($"focus: restore {when} failed: {ex.Message}"); return null; }
             if (ok) PendingFocus.Clear(dev.SerialNumber);
             Log(ok ? $"focus: restored {AfLabel(value)} {when} (checked)"
                    : $"focus: could NOT restore {AfLabel(value)} {when}; will try again next time the camera is used");
+            return ok ? value : (int?)null;
         }
 
-        // Put back a setting saved by a helper that died mid-shot. Called from the camera
-        // screens' settings read and from release, so it heals before RPS gets the camera.
-        private static void RestorePendingNikonFocus(ICameraDevice dev)
+        // Called from the camera screens' settings read and from release, so the camera is
+        // right before an operator shoots and before RPS gets it:
+        //  - put back a setting saved by a helper that died mid-shot;
+        //  - otherwise, a camera on MF (camera setting) goes back to autofocus (policy, 2026-12-18).
+        // Off the pump thread only: CameraInitDone is raised from the driver while we wait.
+        private static void WaitForNikonInitDone(ICameraDevice dev)
         {
-            if (dev == null || !IsNikon(dev)) return;
+            for (int waited = 0; !ReferenceEquals(_initDone, dev) && waited < 8000; waited += 100) Thread.Sleep(100);
+        }
+
+        // Returns the focus setting as last known (read or just written), or null if unknown.
+        private static int? EnsureNikonFocus(ICameraDevice dev)
+        {
+            if (dev == null || !IsNikon(dev)) return null;
+            WaitForNikonInitDone(dev);
             int? pending = PendingFocus.Get(dev.SerialNumber);
-            if (!pending.HasValue) return;
             int? current = OnPump<int?>(() => ReadNikonAfSettled(dev, 2000));
-            if (current.HasValue && current != 4) { PendingFocus.Clear(dev.SerialNumber); return; } // changed by hand since
-            RestoreNikonFocus(dev, pending.Value, "from an interrupted capture");
+            if (pending.HasValue)
+            {
+                if (current.HasValue && current != 4) { PendingFocus.Clear(dev.SerialNumber); return current; } // changed by hand since
+                return RestoreNikonFocus(dev, pending.Value, "from an interrupted capture") ?? current;
+            }
+            if (current == 4)
+            {
+                Log($"focus: found on {AfLabel(4)}; switching to {AfLabel(AUTOFOCUS)}");
+                return RestoreNikonFocus(dev, AUTOFOCUS, "from manual focus") ?? current;
+            }
+            if (current == 3) Log("focus: lens switch is on M; can't change that over USB");
+            return current;
         }
 
         // Plain shutter release, retried while the camera reports busy (the previous photo is
@@ -561,7 +614,7 @@ namespace CameraHost
         private static void Release()
         {
             // last chance to put back a Nikon focus setting before RPS gets the camera
-            try { var d = GetDevice(); if (d != null && d.IsConnected) RestorePendingNikonFocus(d); }
+            try { var d = GetDevice(); if (d != null && d.IsConnected) EnsureNikonFocus(d); }
             catch (Exception ex) { Log("focus: " + ex.Message); }
             try
             {
